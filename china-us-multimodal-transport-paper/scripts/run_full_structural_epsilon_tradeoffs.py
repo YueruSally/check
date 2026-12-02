@@ -218,6 +218,7 @@ def solve_tradeoff(
                 "quantity_feu": allocation.quantity_feu,
                 "gateway": gateway_for_path(model.data, allocation.arc_ids),
                 "arc_ids": list(allocation.arc_ids),
+                "service_departure_ranks": list(allocation.service_departure_ranks),
             }
             for allocation in stage_two.allocations
         ],
