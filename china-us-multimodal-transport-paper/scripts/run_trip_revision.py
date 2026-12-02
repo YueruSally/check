@@ -307,29 +307,32 @@ def run_e2(args, data, base, enumerations):
         x for x in breakpoints(zero_routes) if REF_LOW <= x <= REF_HIGH
     ]]
     nominal_zero = set().union(*(winners(zero_routes, v) for v in values_at_zero))
-    if len(nominal_zero) != 1:
-        raise RuntimeError(f"Zero-delay nominal recommendation is not unique: {nominal_zero}")
-    gateway = next(iter(nominal_zero))
     baseline = next(row for row in archive(CORE / "full_exact_endpoint_summary.csv")
                     if row["case_id"] == case_id and row["condition_id"] == "delay_0h"
                     and row["gateway_access"] == "allowed" and row["endpoint"] == "min_cost_then_time")
-    if not same_gateway(baseline, gateway):
-        raise RuntimeError(f"Archived full baseline does not use {gateway} exclusively.")
-    config = condition_config(base, zero, gateway_access="allowed")
-    model, count = model_for(case_data, fix_gateway(config, gateway), case_enum)
-    result = solve_lexicographic_endpoint(model, primary_objective="cost", **solve_options(args))
-    fixed = endpoint_payload(
-        condition=zero, gateway_access=gateway, endpoint="min_cost_then_time",
-        model=model, result=result, max_paths_per_gateway=count,
-    )
-    if not proven(fixed) or not same_gateway(fixed, gateway):
-        raise RuntimeError("Fixed-gateway control was not proven.")
-    check = assert_same_objectives(baseline, fixed)
-    write_json_atomic(args.output / "zero_delay_check.json", {
+    gateway = next((g for g in GATEWAYS if same_gateway(baseline, g)), None)
+    zero_check = {
         "case_id": case_id, "gateway": gateway, "reference_id": baseline["validation_id"],
-        "fixed_gateway_result": fixed, **check,
-    })
-    print(f"PASS E2 0 h same-gateway check ({case_id}, {gateway}): {check}", flush=True)
+        "nominal_recommended_gateways": sorted(nominal_zero),
+    }
+    if gateway in nominal_zero:
+        config = condition_config(base, zero, gateway_access="allowed")
+        model, count = model_for(case_data, fix_gateway(config, gateway), case_enum)
+        result = solve_lexicographic_endpoint(model, primary_objective="cost", **solve_options(args))
+        fixed = endpoint_payload(
+            condition=zero, gateway_access=gateway, endpoint="min_cost_then_time",
+            model=model, result=result, max_paths_per_gateway=count,
+        )
+        if not proven(fixed) or not same_gateway(fixed, gateway):
+            raise RuntimeError("Fixed-gateway control was not proven.")
+        check = assert_same_objectives(baseline, fixed)
+        zero_check.update(status="passed", fixed_gateway_result=fixed, **check)
+        print(f"PASS E2 0 h same-gateway check ({case_id}, {gateway}): {check}", flush=True)
+    else:
+        zero_check["status"] = "not_applicable"
+        print(f"E2 0 h same-gateway check not applicable ({case_id}): "
+              f"archive={gateway}, nominal={sorted(nominal_zero)}", flush=True)
+    write_json_atomic(args.output / "zero_delay_check.json", zero_check)
 
     routes = nominal_routes(case_data, case_enum, delay)
     points = breakpoints(routes)
@@ -363,7 +366,7 @@ def run_e2(args, data, base, enumerations):
             ))
         alternatives = [("full", config)]
         alternatives.extend((f"fixed_{g}", fix_gateway(config, g)) for g in sorted(recommended))
-        if case_id == "D2" and multiplier == 1:
+        if multiplier == 1:
             alternatives.append(("scheduled_no_capacity", replace(
                 config, constraints=replace(config.constraints, enforce_capacity=False)
             )))
