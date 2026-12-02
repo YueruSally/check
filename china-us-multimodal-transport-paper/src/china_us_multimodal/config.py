@@ -47,6 +47,7 @@ class ScenarioConfig:
     seattle_tacoma_ocean_departure_delay_h: float = 0.0
     demand_multiplier: float = 1.0
     disabled_gateways: tuple[str, ...] = ()
+    uswc_ocean_arrival_wait_h: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -108,6 +109,7 @@ def load_config(path: str | Path, scenario_name: str | None = None) -> ModelConf
     for field_name, delay_h in (
         ("uswc_ocean_departure_delay_h", scenario.uswc_ocean_departure_delay_h),
         ("usec_ocean_departure_delay_h", scenario.usec_ocean_departure_delay_h),
+        ("uswc_ocean_arrival_wait_h", scenario.uswc_ocean_arrival_wait_h),
         (
             "la_lb_ocean_departure_delay_h",
             scenario.la_lb_ocean_departure_delay_h,

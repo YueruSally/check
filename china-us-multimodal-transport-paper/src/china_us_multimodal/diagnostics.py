@@ -7,6 +7,7 @@ from .config import ModelConfig
 from .domain import ModelData, NodeKind, RouteAllocation
 from .evaluator import (
     _scenario_arc_cost,
+    _scenario_ocean_arrival_wait_h,
     _scenario_ocean_departure_delay_h,
     _scenario_port_capacity_multiplier,
 )
@@ -71,7 +72,7 @@ def capacity_usage_rows(
             day = math.floor(departure_h / 24)
             daily_arc_usage[(arc.id, day)] += allocation.quantity_feu
             daily_node_usage[(arc.origin, day)] += allocation.quantity_feu
-            current_h = departure_h + arc.transit_time_h
+            current_h = departure_h + arc.transit_time_h + _scenario_ocean_arrival_wait_h(arc, config)
             previous = arc
 
     rows: list[dict[str, object]] = []
@@ -221,7 +222,8 @@ def route_component_rows(
                     scheduled.departure_h
                     + _scenario_ocean_departure_delay_h(arc, config)
                 )
-            waiting_h = max(0.0, departure_h - current_h)
+            arrival_wait_h = _scenario_ocean_arrival_wait_h(arc, config)
+            waiting_h = max(0.0, departure_h - current_h) + arrival_wait_h
             totals["waiting_h"] += waiting_h
             totals["holding_cost_usd"] += (
                 config.operational_costs.holding_usd_per_feu_h
@@ -238,7 +240,7 @@ def route_component_rows(
                 stage = "china_inland"
             totals[f"{stage}_transit_h"] += arc.transit_time_h
             totals[f"{stage}_transport_cost_usd"] += arc_cost
-            current_h = departure_h + arc.transit_time_h
+            current_h = departure_h + arc.transit_time_h + arrival_wait_h
             if arc.destination == gateway:
                 reached_gateway = True
             previous = arc

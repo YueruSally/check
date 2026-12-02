@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run the TRIP revision baselines, gateway comparison or cost audit."""
+"""Run the TRIP revision baselines, gateway comparison, cost audit or arrival check."""
 
 from __future__ import annotations
 
@@ -51,7 +51,7 @@ REFERENCE = (
 )
 COST = "total_cost_usd"
 TIME = "quantity_weighted_mean_delivery_time_h"
-E1_RETRY_FEASIBILITY_TOLERANCE = 1e-8
+RETRY_FEASIBILITY_TOLERANCE = 1e-8
 
 
 def solve_options(args):
@@ -127,14 +127,14 @@ def baseline_settings(row, suite):
     return row["case_id"], dimension, multiplier, row["endpoint"]
 
 
-def e1_evaluator_failed_after_optimal_solves(row):
+def evaluator_failed_after_optimal_solves(row):
     return (
         not row.get("evaluator_consistent")
         and tuple(call["status_code"] for call in row.get("solver_calls", ())) == (0, 0)
     )
 
 
-def solve_e1_baseline(args, condition, side, endpoint, model, path_count, checkpoint, row):
+def solve_baseline_endpoint(args, condition, side, endpoint, model, path_count, checkpoint, row):
     def solve(extra_options):
         result = solve_lexicographic_endpoint(
             model, primary_objective=dict(ENDPOINTS)[endpoint],
@@ -145,9 +145,9 @@ def solve_e1_baseline(args, condition, side, endpoint, model, path_count, checkp
             model=model, result=result, max_paths_per_gateway=path_count,
         )
 
-    if not e1_evaluator_failed_after_optimal_solves(row):
+    if not evaluator_failed_after_optimal_solves(row):
         row = solve({})
-    if e1_evaluator_failed_after_optimal_solves(row):
+    if evaluator_failed_after_optimal_solves(row):
         fields = (
             "solver_calls", "lexicographic_proven", "feasible", "violations",
             "evaluator_consistent", "evaluator_cost_abs_error", "evaluator_time_abs_error",
@@ -159,13 +159,13 @@ def solve_e1_baseline(args, condition, side, endpoint, model, path_count, checkp
         for presolve in (True, False):
             options = {
                 "presolve": presolve,
-                "mip_feasibility_tolerance": E1_RETRY_FEASIBILITY_TOLERANCE,
+                "mip_feasibility_tolerance": RETRY_FEASIBILITY_TOLERANCE,
             }
-            print(f"[E1 numerical retry] {checkpoint.stem} {options}", flush=True)
+            print(f"[{args.experiment.upper()} numerical retry] {checkpoint.stem} {options}", flush=True)
             row = solve(options)
             attempts.append({"options": options, **{key: row[key] for key in fields}})
             row["numerical_retry_attempts"] = attempts
-            print(f"[E1 numerical retry] proven={int(proven(row))} "
+            print(f"[{args.experiment.upper()} numerical retry] proven={int(proven(row))} "
                   f"cost_abs_error_usd={row['evaluator_cost_abs_error']}", flush=True)
             if proven(row):
                 break
@@ -217,7 +217,7 @@ def run_e1(args, data, base, enumerations):
                 else:
                     config = sensitivity_config(base, spec, side)
                 model, number_of_paths = model_for(scaled, config, enumerations[case_id])
-                row = solve_e1_baseline(
+                row = solve_baseline_endpoint(
                     args, condition, side, endpoint, model, number_of_paths, checkpoint, row,
                 )
                 row.update(
@@ -496,9 +496,49 @@ def run_e3(args, data, base):
     print(f"Completed E3: {len(summaries)} reconciled archived endpoints.")
 
 
+def run_e5_zero(args, data, base, enumerations):
+    reference = {
+        (row["case_id"], row["gateway_access"], row["endpoint"]): row
+        for row in archive(CORE / "full_exact_endpoint_summary.csv")
+        if row["condition_id"] == "delay_0h"
+    }
+    results = []
+    for case in CASES:
+        condition = ExactCondition(case, "arrival_wait_0h", "trip_e5_zero")
+        for side in ACCESS:
+            config = condition_config(base, condition, gateway_access=side)
+            model, path_count = model_for(data[case], config, enumerations[case])
+            for endpoint, _ in ENDPOINTS:
+                task = f"{case}_{side}_{endpoint}"
+                checkpoint = args.output / "checkpoints" / f"{task}.json"
+                row = load_json(checkpoint) if checkpoint.exists() else {}
+                if not proven(row):
+                    row = solve_baseline_endpoint(
+                        args, condition, side, endpoint, model, path_count, checkpoint, row,
+                    )
+                    write_json_atomic(checkpoint, row)
+                if not proven(row):
+                    raise RuntimeError(f"Unresolved E5 baseline; inspect {checkpoint}.")
+                archived = reference[case, side, endpoint]
+                difference = assert_same_objectives(archived, row)
+                results.append({
+                    "case_id": case,
+                    "gateway_access": side,
+                    "endpoint": endpoint,
+                    "arrival_wait_h": config.scenario.uswc_ocean_arrival_wait_h,
+                    "archive_id": archived["validation_id"],
+                    COST: row[COST],
+                    TIME: row[TIME],
+                    **difference,
+                })
+                print(f"PASS E5 0 h {task}: {difference}", flush=True)
+    write_csv(args.output / "zero_wait_reproduction.csv", results)
+    print(f"Completed E5 0 h: {len(results)} endpoints matched.")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("experiment", choices=("e1", "e2", "e3"))
+    parser.add_argument("experiment", choices=("e1", "e2", "e3", "e5-zero"))
     parser.add_argument("--data", type=Path, default=Path("data/pilot_v2"))
     parser.add_argument("--config", type=Path, default=Path("configs/nsga2_pilot.toml"))
     parser.add_argument("--output", type=Path, required=True)
@@ -530,8 +570,10 @@ def main():
         raise RuntimeError("Structural enumeration cap reached.")
     if args.experiment == "e1":
         run_e1(args, selected, base, enumerations)
-    else:
+    elif args.experiment == "e2":
         run_e2(args, selected, base, enumerations)
+    else:
+        run_e5_zero(args, selected, base, enumerations)
 
 
 if __name__ == "__main__":

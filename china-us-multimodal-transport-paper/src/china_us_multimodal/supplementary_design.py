@@ -157,6 +157,7 @@ def condition_config(
         la_lb_port_capacity_multiplier=1.0,
         seattle_tacoma_port_capacity_multiplier=1.0,
         uswc_ocean_departure_delay_h=condition.uswc_delay_h,
+        uswc_ocean_arrival_wait_h=0.0,
         usec_ocean_departure_delay_h=0.0,
         la_lb_ocean_departure_delay_h=0.0,
         seattle_tacoma_ocean_departure_delay_h=0.0,

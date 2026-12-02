@@ -60,6 +60,12 @@ def _scenario_ocean_departure_delay_h(arc: Arc, config: ModelConfig) -> float:
     return delay_h
 
 
+def _scenario_ocean_arrival_wait_h(arc: Arc, config: ModelConfig) -> float:
+    if arc.mode.value == "ocean" and arc.destination in {"la_lb", "seattle_tacoma"}:
+        return config.scenario.uswc_ocean_arrival_wait_h
+    return 0.0
+
+
 def _scenario_port_capacity_multiplier(node_id: str, config: ModelConfig) -> float:
     multiplier = config.scenario.port_capacity_multiplier
     if node_id in {"la_lb", "seattle_tacoma"}:
@@ -234,7 +240,13 @@ def evaluate_solution(
                 day = math.floor(departure_h / 24)
                 daily_arc_usage[(arc.id, day)] += plan.quantity_feu
                 daily_node_usage[(arc.origin, day)] += plan.quantity_feu
-                current_h = departure_h + arc.transit_time_h
+                arrival_wait_h = _scenario_ocean_arrival_wait_h(arc, config)
+                current_h = departure_h + arc.transit_time_h + arrival_wait_h
+                route_cost += (
+                    config.operational_costs.holding_usd_per_feu_h
+                    * arrival_wait_h
+                    * plan.quantity_feu
+                )
                 route_cost += _scenario_arc_cost(arc, config) * plan.quantity_feu
                 previous = arc
 
