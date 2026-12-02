@@ -51,6 +51,7 @@ REFERENCE = (
 )
 COST = "total_cost_usd"
 TIME = "quantity_weighted_mean_delivery_time_h"
+E1_RETRY_FEASIBILITY_TOLERANCE = 1e-8
 
 
 def solve_options(args):
@@ -126,6 +127,51 @@ def baseline_settings(row, suite):
     return row["case_id"], dimension, multiplier, row["endpoint"]
 
 
+def e1_evaluator_failed_after_optimal_solves(row):
+    return (
+        not row.get("evaluator_consistent")
+        and tuple(call["status_code"] for call in row.get("solver_calls", ())) == (0, 0)
+    )
+
+
+def solve_e1_baseline(args, condition, side, endpoint, model, path_count, checkpoint, row):
+    def solve(extra_options):
+        result = solve_lexicographic_endpoint(
+            model, primary_objective=dict(ENDPOINTS)[endpoint],
+            **solve_options(args), **extra_options,
+        )
+        return endpoint_payload(
+            condition=condition, gateway_access=side, endpoint=endpoint,
+            model=model, result=result, max_paths_per_gateway=path_count,
+        )
+
+    if not e1_evaluator_failed_after_optimal_solves(row):
+        row = solve({})
+    if e1_evaluator_failed_after_optimal_solves(row):
+        fields = (
+            "solver_calls", "lexicographic_proven", "feasible", "violations",
+            "evaluator_consistent", "evaluator_cost_abs_error", "evaluator_time_abs_error",
+            "resource_max_abs_error_feu",
+        )
+        attempts = list(row.get("numerical_retry_attempts") or [
+            {"options": {"presolve": True}, **{key: row[key] for key in fields}}
+        ])
+        for presolve in (True, False):
+            options = {
+                "presolve": presolve,
+                "mip_feasibility_tolerance": E1_RETRY_FEASIBILITY_TOLERANCE,
+            }
+            print(f"[E1 numerical retry] {checkpoint.stem} {options}", flush=True)
+            row = solve(options)
+            attempts.append({"options": options, **{key: row[key] for key in fields}})
+            row["numerical_retry_attempts"] = attempts
+            print(f"[E1 numerical retry] proven={int(proven(row))} "
+                  f"cost_abs_error_usd={row['evaluator_cost_abs_error']}", flush=True)
+            if proven(row):
+                break
+    return row
+
+
 def run_e1(args, data, base, enumerations):
     folder = "cost_sensitivity" if args.group == "costs" else "demand_scale"
     source = SUPPLEMENT / folder / "exact_endpoint_summary.csv"
@@ -171,13 +217,8 @@ def run_e1(args, data, base, enumerations):
                 else:
                     config = sensitivity_config(base, spec, side)
                 model, number_of_paths = model_for(scaled, config, enumerations[case_id])
-                result = solve_lexicographic_endpoint(
-                    model, primary_objective=dict(ENDPOINTS)[endpoint],
-                    **solve_options(args),
-                )
-                row = endpoint_payload(
-                    condition=condition, gateway_access=side, endpoint=endpoint,
-                    model=model, result=result, max_paths_per_gateway=number_of_paths,
+                row = solve_e1_baseline(
+                    args, condition, side, endpoint, model, number_of_paths, checkpoint, row,
                 )
                 row.update(
                     validation_id=task, sensitivity_dimension=dimension,
@@ -221,7 +262,8 @@ def run_e1(args, data, base, enumerations):
             })
         pairs.append(output)
     write_csv(args.output / "baseline_endpoints.csv", [
-        {key: value for key, value in row.items() if key not in ("allocations", "solver_calls")}
+        {key: value for key, value in row.items()
+         if key not in ("allocations", "solver_calls", "numerical_retry_attempts")}
         for row in baselines.values()
     ])
     write_csv(args.output / "paired_incremental_values.csv", pairs)

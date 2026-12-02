@@ -689,6 +689,8 @@ def solve_lexicographic_endpoint(
     mip_relative_gap: float = 1e-8,
     primary_relative_tolerance: float = 1e-9,
     primary_absolute_tolerance: float = 1e-6,
+    presolve: bool = True,
+    mip_feasibility_tolerance: float | None = None,
 ) -> ExactEndpointResult:
     """Solve one two-stage endpoint and verify it with ``evaluate_solution``.
 
@@ -709,8 +711,11 @@ def solve_lexicographic_endpoint(
     options = {
         "time_limit": float(time_limit_seconds),
         "mip_rel_gap": float(mip_relative_gap),
-        "presolve": True,
+        "presolve": presolve,
     }
+    if mip_feasibility_tolerance is not None:
+        # SciPy forwards this native option to HiGHS.
+        options["mip_feasibility_tolerance"] = mip_feasibility_tolerance
     started = time.perf_counter()
     stage_one = milp(
         c=np.asarray(primary),
