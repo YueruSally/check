@@ -17,7 +17,7 @@ from china_us_multimodal.diagnostics import route_component_rows
 from china_us_multimodal.domain import RouteAllocation
 from china_us_multimodal.exact_endpoint import solve_lexicographic_endpoint
 from china_us_multimodal.io import load_model_data, select_case
-from china_us_multimodal.supplementary_design import ExactCondition, condition_config
+from china_us_multimodal.supplementary_design import DELAY_GRID_H, ExactCondition, condition_config
 from run_final_path_coverage import GATEWAYS, build_full_model, enumerate_case_paths
 from run_final_results_addenda import require_fields, write_csv
 from run_full_structural_cost_sensitivity import (
@@ -52,6 +52,8 @@ REFERENCE = (
 COST = "total_cost_usd"
 TIME = "quantity_weighted_mean_delivery_time_h"
 RETRY_FEASIBILITY_TOLERANCE = 1e-8
+E5_GRID_H = tuple(sorted((*DELAY_GRID_H, 216, 276, 384, 432, 480)))
+E5_MECHANISMS = ("departure_delay", "arrival_wait")
 
 
 def solve_options(args):
@@ -89,12 +91,14 @@ def record_run(args):
         raise RuntimeError(f"No input tables found in {args.data}.")
     identity = {
         "experiment": args.experiment, "group": args.group,
-        "case": args.case if args.experiment == "e2" else None,
+        "case": args.case if args.experiment in {"e2", "e5"} else None,
         "delay_h": args.delay_h if args.experiment == "e2" else None,
         "time_cap_h": args.time_cap_h if args.experiment == "e2" else None,
         "max_extra_service_departures": EXTRA_DEPARTURES,
         "input_sha256": {file.name: hashlib.sha256(file.read_bytes()).hexdigest() for file in inputs},
     }
+    if args.experiment == "e5":
+        identity["delay_grid_h"] = list(E5_GRID_H)
     path = args.output / "run_manifest.json"
     if path.exists() and load_json(path)["identity"] != identity:
         raise RuntimeError(f"Output belongs to a different run: {args.output}")
@@ -536,9 +540,149 @@ def run_e5_zero(args, data, base, enumerations):
     print(f"Completed E5 0 h: {len(results)} endpoints matched.")
 
 
+def e5_departure_references(case):
+    references = {}
+    core = CORE / "full_exact_endpoint_summary.csv"
+    for row in archive(core):
+        delay = float(row["uswc_delay_h"])
+        if row["case_id"] == case and row["condition_id"] == f"delay_{delay:g}h":
+            references[delay, row["gateway_access"], row["endpoint"]] = (row, str(core))
+    inland = SUPPLEMENT / "local_inland_bottleneck/exact_endpoint_summary.csv"
+    for row in archive(inland):
+        delay = float(row["uswc_delay_h"])
+        if (row["case_id"] == case and delay in (216, 276)
+                and float(row["binding_arc_capacity_multiplier"]) == 1.0
+                and float(row["uswc_capacity_multiplier"]) == 1.0):
+            key = delay, row["gateway_access"], row["endpoint"]
+            references.setdefault(key, (row, str(inland)))
+    return references
+
+
+def e5_zero_references(args, departure):
+    zero = args.zero_check
+    identity = load_json(zero / "run_manifest.json")["identity"]
+    current = load_json(args.output / "run_manifest.json")["identity"]
+    if (identity["experiment"] != "e5-zero"
+            or identity["input_sha256"] != current["input_sha256"]
+            or identity["max_extra_service_departures"] != EXTRA_DEPARTURES):
+        raise RuntimeError(f"E5 requires a matching 0 h reproduction: {zero}")
+    report = read_csv(zero / "zero_wait_reproduction.csv")
+    completed = {(r["gateway_access"], r["endpoint"]) for r in report
+                 if r["case_id"] == args.case and float(r["arrival_wait_h"]) == 0}
+    references = {}
+    for side in ACCESS:
+        for endpoint, _ in ENDPOINTS:
+            checkpoint = zero / "checkpoints" / f"{args.case}_{side}_{endpoint}.json"
+            if (side, endpoint) not in completed:
+                raise RuntimeError(f"Missing E5 0 h reproduction for {args.case}, {side}, {endpoint}")
+            row = load_json(checkpoint)
+            if not proven(row):
+                raise RuntimeError(f"Unproven 0 h checkpoint: {checkpoint}")
+            archived, _ = departure[0, side, endpoint]
+            assert_same_objectives(archived, row)
+            references[0, side, endpoint] = (row, str(checkpoint))
+    return references
+
+
+def e5_comparisons(case, completed):
+    for delay in E5_GRID_H:
+        for endpoint, _ in ENDPOINTS:
+            row = {"case_id": case, "delay_h": delay, "endpoint": endpoint}
+            for mechanism in E5_MECHANISMS:
+                allowed, restricted = (completed[mechanism, delay, side, endpoint] for side in ACCESS)
+                ref_allowed, ref_restricted = (completed[mechanism, 0, side, endpoint] for side in ACCESS)
+                row[f"{mechanism}_ny_nj_share"] = float(allowed["ny_nj_share"])
+                for metric, field in (("cost_usd", COST), ("mean_time_h", TIME)):
+                    benefit = float(restricted[field]) - float(allowed[field])
+                    baseline = float(ref_restricted[field]) - float(ref_allowed[field])
+                    row[f"{mechanism}_allowed_{metric}"] = float(allowed[field])
+                    row[f"{mechanism}_restricted_{metric}"] = float(restricted[field])
+                    row[f"{mechanism}_access_{metric}"] = benefit
+                    row[f"{mechanism}_incremental_access_{metric}"] = benefit - baseline
+            for metric in ("ny_nj_share", "incremental_access_cost_usd", "incremental_access_mean_time_h"):
+                row[f"arrival_minus_departure_{metric}"] = (
+                    row[f"arrival_wait_{metric}"] - row[f"departure_delay_{metric}"]
+                )
+            yield row
+
+
+def run_e5_grid(args, data, base, enumerations):
+    case = args.case
+    departure = e5_departure_references(case)
+    references = {"departure_delay": departure, "arrival_wait": e5_zero_references(args, departure)}
+    completed = {}
+    unresolved = []
+    new = 0
+    for index, delay in enumerate(E5_GRID_H, start=1):
+        for mechanism in E5_MECHANISMS:
+            condition = ExactCondition(
+                case, f"{mechanism}_{delay}h", "trip_e5",
+                uswc_delay_h=float(delay) if mechanism == "departure_delay" else 0.0,
+            )
+            for side in ACCESS:
+                model = None
+                for endpoint, _ in ENDPOINTS:
+                    key = delay, side, endpoint
+                    prior = references[mechanism].get(key)
+                    task = f"{case}_{condition.condition_id}_{side}_{endpoint}"
+                    if prior is None:
+                        checkpoint = args.output / "checkpoints" / f"{task}.json"
+                        row = load_json(checkpoint) if checkpoint.exists() else {}
+                        if not proven(row):
+                            if model is None:
+                                config = condition_config(base, condition, gateway_access=side)
+                                if mechanism == "arrival_wait":
+                                    config = replace(config, scenario=replace(
+                                        config.scenario, uswc_ocean_arrival_wait_h=float(delay),
+                                    ))
+                                model, path_count = model_for(data[case], config, enumerations[case])
+                            row = solve_baseline_endpoint(
+                                args, condition, side, endpoint, model, path_count, checkpoint, row,
+                            )
+                            row["uswc_arrival_wait_h"] = model.config.scenario.uswc_ocean_arrival_wait_h
+                            write_json_atomic(checkpoint, row)
+                            new += 1
+                        source = str(checkpoint)
+                    else:
+                        row, source = prior
+                    passed = proven(row)
+                    print(f"E5 [{index}/{len(E5_GRID_H)}] {task} proven={int(passed)}"
+                          f"{' reused' if prior is not None else ''}", flush=True)
+                    if not passed:
+                        unresolved.append(task)
+                        continue
+                    completed[mechanism, delay, side, endpoint] = {
+                        "delay_mechanism": mechanism, "delay_h": delay, "source": source,
+                        "uswc_arrival_wait_h": delay if mechanism == "arrival_wait" else 0,
+                        **{k: v for k, v in row.items()
+                           if k not in ("allocations", "solver_calls", "numerical_retry_attempts")},
+                    }
+    if unresolved:
+        raise RuntimeError(f"{case}: {len(unresolved)} unresolved E5 endpoints: {', '.join(unresolved)}")
+    comparisons = list(e5_comparisons(case, completed))
+    write_csv(args.output / "endpoint_summary.csv", list(completed.values()))
+    write_csv(args.output / "mechanism_comparison.csv", comparisons)
+    for endpoint, _ in ENDPOINTS:
+        rows = [row for row in comparisons if row["endpoint"] == endpoint]
+        first = {mechanism: next(
+            (row["delay_h"] for row in rows if row[f"{mechanism}_ny_nj_share"] >= 0.10),
+            None,
+        ) for mechanism in E5_MECHANISMS}
+        print(f"{case} {endpoint}: first tested delay with reported NYNJ share >=10% {first}")
+        metric, tolerance = (
+            ("cost_usd", COST_TOL_USD) if endpoint == "min_cost_then_time"
+            else ("mean_time_h", TIME_TOL_H)
+        )
+        difference = f"arrival_minus_departure_incremental_access_{metric}"
+        print(f"{case} {endpoint}: {sum(abs(row[difference]) > tolerance for row in rows)} "
+              f"delays with an incremental access difference in {metric} beyond reporting tolerance")
+    print(f"Completed E5 {case}: {len(completed)} endpoints, {len(comparisons)} comparisons, "
+          f"{new} newly solved this invocation.")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("experiment", choices=("e1", "e2", "e3", "e5-zero"))
+    parser.add_argument("experiment", choices=("e1", "e2", "e3", "e5-zero", "e5"))
     parser.add_argument("--data", type=Path, default=Path("data/pilot_v2"))
     parser.add_argument("--config", type=Path, default=Path("configs/nsga2_pilot.toml"))
     parser.add_argument("--output", type=Path, required=True)
@@ -547,6 +691,7 @@ def main():
     parser.add_argument("--delay-h", type=float, default=288.0)
     parser.add_argument("--time-cap-h", type=float, default=900.0)
     parser.add_argument("--time-limit-seconds", type=float, default=900.0)
+    parser.add_argument("--zero-check", type=Path, default=Path("results/trip_revision/e5_zero"))
     args = parser.parse_args()
     if args.experiment == "e1" and args.group is None:
         parser.error("E1 requires --group costs or --group demand.")
@@ -559,7 +704,7 @@ def main():
     record_run(args)
     base = load_config(args.config, "pilot_baseline")
     data = load_model_data(args.data)
-    cases = (args.case,) if args.experiment == "e2" else CASES
+    cases = (args.case,) if args.experiment in {"e2", "e5"} else CASES
     selected = {case: select_case(data, case) for case in cases}
     if args.experiment == "e3":
         run_e3(args, selected, base)
@@ -572,8 +717,10 @@ def main():
         run_e1(args, selected, base, enumerations)
     elif args.experiment == "e2":
         run_e2(args, selected, base, enumerations)
-    else:
+    elif args.experiment == "e5-zero":
         run_e5_zero(args, selected, base, enumerations)
+    else:
+        run_e5_grid(args, selected, base, enumerations)
 
 
 if __name__ == "__main__":
