@@ -61,8 +61,12 @@ def _scenario_ocean_departure_delay_h(arc: Arc, config: ModelConfig) -> float:
 
 
 def _scenario_ocean_arrival_wait_h(arc: Arc, config: ModelConfig) -> float:
-    if arc.mode.value == "ocean" and arc.destination in {"la_lb", "seattle_tacoma"}:
+    if arc.mode.value != "ocean":
+        return 0.0
+    if arc.destination in {"la_lb", "seattle_tacoma"}:
         return config.scenario.uswc_ocean_arrival_wait_h
+    if arc.destination == "ny_nj":
+        return config.scenario.usec_ocean_arrival_wait_h
     return 0.0
 
 

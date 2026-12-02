@@ -54,6 +54,9 @@ TIME = "quantity_weighted_mean_delivery_time_h"
 RETRY_FEASIBILITY_TOLERANCE = 1e-8
 E5_GRID_H = tuple(sorted((*DELAY_GRID_H, 216, 276, 384, 432, 480)))
 E5_MECHANISMS = ("departure_delay", "arrival_wait")
+E6_WEST_WAITS_H = (0, 288)
+E6_EAST_WAITS_H = (0, 48, 96)
+E5_CITY = {"D1": "chicago", "D2": "memphis", "D3": "columbus"}
 
 
 def solve_options(args):
@@ -99,6 +102,9 @@ def record_run(args):
     }
     if args.experiment == "e5":
         identity["delay_grid_h"] = list(E5_GRID_H)
+    if args.experiment == "e6":
+        identity["west_wait_h"] = list(E6_WEST_WAITS_H)
+        identity["east_wait_h"] = list(E6_EAST_WAITS_H)
     path = args.output / "run_manifest.json"
     if path.exists() and load_json(path)["identity"] != identity:
         raise RuntimeError(f"Output belongs to a different run: {args.output}")
@@ -138,11 +144,16 @@ def evaluator_failed_after_optimal_solves(row):
     )
 
 
-def solve_baseline_endpoint(args, condition, side, endpoint, model, path_count, checkpoint, row):
+def solve_baseline_endpoint(
+    args, condition, side, endpoint, model, path_count, checkpoint, row, *, solver_options=None,
+):
+    base_options = solve_options(args) if solver_options is None else solver_options
+    experiment = getattr(args, "experiment", "regional").upper()
+
     def solve(extra_options):
         result = solve_lexicographic_endpoint(
             model, primary_objective=dict(ENDPOINTS)[endpoint],
-            **solve_options(args), **extra_options,
+            **base_options, **extra_options,
         )
         return endpoint_payload(
             condition=condition, gateway_access=side, endpoint=endpoint,
@@ -165,11 +176,11 @@ def solve_baseline_endpoint(args, condition, side, endpoint, model, path_count, 
                 "presolve": presolve,
                 "mip_feasibility_tolerance": RETRY_FEASIBILITY_TOLERANCE,
             }
-            print(f"[{args.experiment.upper()} numerical retry] {checkpoint.stem} {options}", flush=True)
+            print(f"[{experiment} numerical retry] {checkpoint.stem} {options}", flush=True)
             row = solve(options)
             attempts.append({"options": options, **{key: row[key] for key in fields}})
             row["numerical_retry_attempts"] = attempts
-            print(f"[{args.experiment.upper()} numerical retry] proven={int(proven(row))} "
+            print(f"[{experiment} numerical retry] proven={int(proven(row))} "
                   f"cost_abs_error_usd={row['evaluator_cost_abs_error']}", flush=True)
             if proven(row):
                 break
@@ -680,9 +691,108 @@ def run_e5_grid(args, data, base, enumerations):
           f"{new} newly solved this invocation.")
 
 
+def e6_reference(args, case):
+    folder = args.e5_root / f"e5_{E5_CITY[case]}"
+    reference = load_json(folder / "run_manifest.json")["identity"]
+    current = load_json(args.output / "run_manifest.json")["identity"]
+    if (reference["experiment"] != "e5" or reference["case"] != case
+            or reference["input_sha256"] != current["input_sha256"]):
+        raise RuntimeError(f"E6 requires an E5 reference with matching inputs: {folder}")
+    path = folder / "endpoint_summary.csv"
+    rows = {}
+    for row in archive(path):
+        west = float(row["delay_h"])
+        if row["delay_mechanism"] == "arrival_wait" and west in E6_WEST_WAITS_H:
+            key = west, row["gateway_access"], row["endpoint"]
+            if row["case_id"] != case or key in rows:
+                raise RuntimeError(f"Ambiguous E5 reference in {path}: {key}")
+            rows[key] = row
+    if len(rows) != len(E6_WEST_WAITS_H) * len(ACCESS) * len(ENDPOINTS):
+        raise RuntimeError(f"Incomplete E5 reference in {path}")
+    return rows, str(path)
+
+
+def run_e6(args, data, base, enumerations):
+    results = {}
+    unresolved = []
+    for case in CASES:
+        archived, reference_path = e6_reference(args, case)
+        for east_wait in E6_EAST_WAITS_H:
+            for west_wait in E6_WEST_WAITS_H:
+                condition = ExactCondition(
+                    case, f"west_wait_{west_wait}h_nynj_wait_{east_wait}h", "trip_e6",
+                )
+                model = None
+                for access in ACCESS:
+                    for endpoint, _ in ENDPOINTS:
+                        task = f"{case}_{condition.condition_id}_{access}_{endpoint}"
+                        if not east_wait or access == "restricted":
+                            # Restricted routes never visit NYNJ, so the eastern wait is irrelevant.
+                            row = archived[west_wait, access, endpoint]
+                            source = reference_path
+                        else:
+                            checkpoint = args.output / "checkpoints" / f"{task}.json"
+                            row = load_json(checkpoint) if checkpoint.exists() else {}
+                            if not proven(row):
+                                if model is None:
+                                    config = condition_config(base, condition, gateway_access=access)
+                                    config = replace(config, scenario=replace(
+                                        config.scenario, uswc_ocean_arrival_wait_h=west_wait,
+                                        usec_ocean_arrival_wait_h=east_wait,
+                                    ))
+                                    model, path_count = model_for(data[case], config, enumerations[case])
+                                row = solve_baseline_endpoint(
+                                    args, condition, access, endpoint, model, path_count, checkpoint, row,
+                                )
+                                write_json_atomic(checkpoint, row)
+                            source = str(checkpoint)
+                            print(f"E6 {task} proven={int(proven(row))}", flush=True)
+                        if not proven(row):
+                            unresolved.append(task)
+                            continue
+                        results[case, east_wait, west_wait, access, endpoint] = {
+                            "case_id": case, "west_wait_h": west_wait, "ny_nj_wait_h": east_wait,
+                            "gateway_access": access, "endpoint": endpoint, "source": source,
+                            "source_validation_id": row["validation_id"],
+                            COST: float(row[COST]), TIME: float(row[TIME]),
+                            "lexicographic_proven": int(row["lexicographic_proven"]),
+                            "evaluator_consistent": int(row["evaluator_consistent"]),
+                            "feasible": int(row["feasible"]),
+                            "ny_nj_share": float(row["ny_nj_share"]),
+                        }
+    if unresolved:
+        raise RuntimeError("Unresolved E6 endpoints: " + ", ".join(unresolved))
+
+    comparisons = []
+    for case in CASES:
+        for endpoint, _ in ENDPOINTS:
+            for east_wait in E6_EAST_WAITS_H:
+                base_open, base_closed = (results[case, east_wait, 0, side, endpoint] for side in ACCESS)
+                shock_open, shock_closed = (results[case, east_wait, 288, side, endpoint] for side in ACCESS)
+                row = {
+                    "case_id": case, "ny_nj_wait_h": east_wait, "endpoint": endpoint,
+                    "ny_nj_share_at_0h_west": base_open["ny_nj_share"],
+                    "ny_nj_share_at_288h_west": shock_open["ny_nj_share"],
+                }
+                for metric, field in (("cost_usd", COST), ("mean_time_h", TIME)):
+                    base_value = base_closed[field] - base_open[field]
+                    shock_value = shock_closed[field] - shock_open[field]
+                    row[f"access_{metric}_at_0h_west"] = base_value
+                    row[f"access_{metric}_at_288h_west"] = shock_value
+                    row[f"incremental_access_{metric}"] = shock_value - base_value
+                comparisons.append(row)
+                primary = "cost_usd" if endpoint == "min_cost_then_time" else "mean_time_h"
+                print(f"E6 {case} {endpoint} NYNJ wait={east_wait} h: "
+                      f"share={100 * shock_open['ny_nj_share']:.2f}% "
+                      f"incremental_{primary}={row[f'incremental_access_{primary}']:.6f}", flush=True)
+    write_csv(args.output / "endpoint_summary.csv", list(results.values()))
+    write_csv(args.output / "east_wait_comparison.csv", comparisons)
+    print(f"Completed E6: {len(results)} endpoint records, {len(comparisons)} comparisons.")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("experiment", choices=("e1", "e2", "e3", "e5-zero", "e5"))
+    parser.add_argument("experiment", choices=("e1", "e2", "e3", "e5-zero", "e5", "e6"))
     parser.add_argument("--data", type=Path, default=Path("data/pilot_v2"))
     parser.add_argument("--config", type=Path, default=Path("configs/nsga2_pilot.toml"))
     parser.add_argument("--output", type=Path, required=True)
@@ -692,6 +802,7 @@ def main():
     parser.add_argument("--time-cap-h", type=float, default=900.0)
     parser.add_argument("--time-limit-seconds", type=float, default=900.0)
     parser.add_argument("--zero-check", type=Path, default=Path("results/trip_revision/e5_zero"))
+    parser.add_argument("--e5-root", type=Path, default=Path("results/trip_revision"))
     args = parser.parse_args()
     if args.experiment == "e1" and args.group is None:
         parser.error("E1 requires --group costs or --group demand.")
@@ -719,8 +830,10 @@ def main():
         run_e2(args, selected, base, enumerations)
     elif args.experiment == "e5-zero":
         run_e5_zero(args, selected, base, enumerations)
-    else:
+    elif args.experiment == "e5":
         run_e5_grid(args, selected, base, enumerations)
+    else:
+        run_e6(args, selected, base, enumerations)
 
 
 if __name__ == "__main__":

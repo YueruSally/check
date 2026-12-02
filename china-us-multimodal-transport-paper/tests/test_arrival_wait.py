@@ -13,11 +13,17 @@ from china_us_multimodal.evaluator import evaluate_solution
 
 
 @pytest.mark.parametrize(
-    ("gateway", "train_departure", "holding_cost", "route_cost"),
-    (("la_lb", 48, 144, 240), ("seattle_tacoma", 48, 144, 240), ("ny_nj", 24, 48, 66)),
+    ("gateway", "west_wait", "east_wait", "train_departure", "holding_cost", "route_cost"),
+    (
+        ("la_lb", 24, 0, 48, 144, 240),
+        ("seattle_tacoma", 24, 0, 48, 144, 240),
+        ("ny_nj", 24, 0, 24, 48, 66),
+        ("ny_nj", 0, 24, 48, 144, 240),
+        ("la_lb", 0, 24, 24, 48, 66),
+    ),
 )
 def test_arrival_wait_shifts_onward_connection_and_preserves_sailing(
-    gateway, train_departure, holding_cost, route_cost,
+    gateway, west_wait, east_wait, train_departure, holding_cost, route_cost,
 ):
     data = ModelData(
         nodes={
@@ -43,7 +49,11 @@ def test_arrival_wait_shifts_onward_connection_and_preserves_sailing(
         ("total_cost_usd", "quantity_weighted_mean_delivery_time_h"),
         ConstraintConfig(),
         PenaltyConfig(tardiness_usd_per_feu_h=3),
-        ScenarioConfig("arrivals", uswc_ocean_arrival_wait_h=24),
+        ScenarioConfig(
+            "arrivals",
+            uswc_ocean_arrival_wait_h=west_wait,
+            usec_ocean_arrival_wait_h=east_wait,
+        ),
         OperationalCostConfig(holding_usd_per_feu_h=2),
     )
     allocations = [RouteAllocation("s", 2, ("sea", "rail"))]
@@ -60,7 +70,7 @@ def test_arrival_wait_shifts_onward_connection_and_preserves_sailing(
     assert ("arc_day", "sea", "0") in resources
     assert ("service_departure", "train", str(train_departure)) in resources
 
-    if gateway != "ny_nj":
+    if west_wait and gateway != "ny_nj":
         departure_case = replace(config, scenario=ScenarioConfig(
             "departures", uswc_ocean_departure_delay_h=24,
         ))

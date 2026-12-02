@@ -22,7 +22,6 @@ from run_final_path_coverage import (
 from run_supplementary_core_exact import (
     ENDPOINTS,
     allocations_from_payload,
-    endpoint_payload,
     endpoint_region_bounds,
     endpoints_coincident,
     load_json,
@@ -30,6 +29,7 @@ from run_supplementary_core_exact import (
     write_csv,
     write_json_atomic,
 )
+from run_trip_revision import proven, solve_baseline_endpoint
 
 
 CASES = ("D1", "D2", "D3")
@@ -76,7 +76,7 @@ def target_arcs(case_data) -> tuple[str, ...]:
     return arc_ids
 
 
-def specs(base_cases) -> tuple[RegionalInlandSpec, ...]:
+def specs(base_cases, delays_h=DELAYS_H) -> tuple[RegionalInlandSpec, ...]:
     rows: list[RegionalInlandSpec] = []
     for case_id, case_data in base_cases.items():
         arc_ids = target_arcs(case_data)
@@ -84,7 +84,7 @@ def specs(base_cases) -> tuple[RegionalInlandSpec, ...]:
             (arc_id, float(case_data.arcs[arc_id].capacity_feu_per_day))
             for arc_id in arc_ids
         )
-        for delay_h in DELAYS_H:
+        for delay_h in delays_h:
             for multiplier in CAPACITY_MULTIPLIERS:
                 rows.append(
                     RegionalInlandSpec(
@@ -140,7 +140,11 @@ def main() -> None:
     parser.add_argument("--relative-tolerance", type=float, default=1e-9)
     parser.add_argument("--absolute-tolerance", type=float, default=1e-6)
     parser.add_argument("--max-extra-service-departures", type=int, default=0)
+    parser.add_argument("--delays-h", type=int, nargs="+", default=DELAYS_H)
     args = parser.parse_args()
+    if any(value < 0 for value in args.delays_h):
+        parser.error("--delays-h must contain non-negative hours.")
+    delays_h = sorted(set(args.delays_h))
 
     structural_manifest = load_json(args.structural_results / "manifest.json")
     if not structural_manifest.get("structural_enumeration_complete"):
@@ -149,7 +153,7 @@ def main() -> None:
     data = load_model_data(args.data)
     base_config = load_config(args.config, "pilot_baseline")
     base_cases = {case_id: select_case(data, case_id) for case_id in CASES}
-    experiment_specs = specs(base_cases)
+    experiment_specs = specs(base_cases, delays_h)
     enumerations = {
         case_id: enumerate_case_paths(
             case_data, base_config, args.enumeration_cap_per_gateway
@@ -166,6 +170,15 @@ def main() -> None:
     checkpoint_root = args.output / "checkpoints"
     total = len(experiment_specs) * 2 * len(ENDPOINTS)
     completed = 0
+    endpoint_payloads = []
+    solver_options = {
+        "time_limit_seconds": args.time_limit_seconds,
+        "mip_relative_gap": args.mip_relative_gap,
+        "primary_relative_tolerance": args.relative_tolerance,
+        "primary_absolute_tolerance": args.absolute_tolerance,
+    }
+    variant = ("structural_full" if args.max_extra_service_departures == 0
+               else f"structural_full_service_plus_{args.max_extra_service_departures}")
     for spec in experiment_specs:
         case_id = spec.condition.case_id
         case_data = adjusted_case_data(base_cases[case_id], spec)
@@ -173,15 +186,17 @@ def main() -> None:
             config = condition_config(base_config, spec.condition, gateway_access=access)
             model = None
             max_paths = None
-            for endpoint, primary in ENDPOINTS:
+            for endpoint, _ in ENDPOINTS:
                 task_id = validation_id(spec, access, endpoint)
                 checkpoint = checkpoint_root / "endpoints" / f"{task_id}.json"
-                if checkpoint.exists():
-                    existing = load_json(checkpoint)
-                    if int(existing.get("lexicographic_proven", 0)) == 1:
-                        completed += 1
-                        print(f"[{completed}/{total}] resume {task_id}", flush=True)
-                        continue
+                existing = load_json(checkpoint) if checkpoint.exists() else {}
+                if existing.get("library_variant") != variant:
+                    existing = {}
+                if proven(existing):
+                    endpoint_payloads.append(existing)
+                    completed += 1
+                    print(f"[{completed}/{total}] resume {task_id}", flush=True)
+                    continue
                 if model is None:
                     model, max_paths = build_full_model(
                         case_data,
@@ -189,31 +204,14 @@ def main() -> None:
                         enumerations[case_id],
                         max_extra_service_departures=args.max_extra_service_departures,
                     )
-                from china_us_multimodal.exact_endpoint import solve_lexicographic_endpoint
-
-                result = solve_lexicographic_endpoint(
-                    model,
-                    primary_objective=primary,
-                    time_limit_seconds=args.time_limit_seconds,
-                    mip_relative_gap=args.mip_relative_gap,
-                    primary_relative_tolerance=args.relative_tolerance,
-                    primary_absolute_tolerance=args.absolute_tolerance,
-                )
-                payload = endpoint_payload(
-                    condition=spec.condition,
-                    gateway_access=access,
-                    endpoint=endpoint,
-                    model=model,
-                    result=result,
-                    max_paths_per_gateway=int(max_paths),
+                payload = solve_baseline_endpoint(
+                    args, spec.condition, access, endpoint, model, int(max_paths), checkpoint,
+                    existing, solver_options=solver_options,
                 )
                 payload.update(
                     {
                         "validation_id": task_id,
-                        "library_variant": (
-                            "structural_full" if args.max_extra_service_departures == 0
-                            else f"structural_full_service_plus_{args.max_extra_service_departures}"
-                        ),
+                        "library_variant": variant,
                         "regional_inland_capacity_multiplier": (
                             spec.capacity_multiplier
                         ),
@@ -221,6 +219,7 @@ def main() -> None:
                     }
                 )
                 write_json_atomic(checkpoint, payload)
+                endpoint_payloads.append(payload)
                 completed += 1
                 print(
                     f"[{completed}/{total}] {task_id} "
@@ -228,10 +227,9 @@ def main() -> None:
                     flush=True,
                 )
 
-    endpoint_payloads = [
-        load_json(path)
-        for path in sorted((checkpoint_root / "endpoints").glob("*.json"))
-    ]
+    unresolved = [row["validation_id"] for row in endpoint_payloads if not proven(row)]
+    if unresolved:
+        raise RuntimeError("Unresolved regional endpoints: " + ", ".join(unresolved))
     endpoint_index = {
         (
             row["case_id"],
@@ -254,8 +252,6 @@ def main() -> None:
             ]
             for endpoint, _ in ENDPOINTS
         }
-        if not all(int(row["lexicographic_proven"]) == 1 for row in endpoints.values()):
-            continue
         if endpoints_coincident(
             endpoints["min_cost_then_time"],
             endpoints["min_time_then_cost"],
@@ -268,6 +264,7 @@ def main() -> None:
 
     share_total = len(planned) * 2
     share_completed = 0
+    share_payloads = []
     for spec, region, endpoint in planned:
         case_id = spec.condition.case_id
         case_data = adjusted_case_data(base_cases[case_id], spec)
@@ -286,7 +283,8 @@ def main() -> None:
             checkpoint = checkpoint_root / "share_bounds" / f"{bound_id}.json"
             if checkpoint.exists():
                 existing = load_json(checkpoint)
-                if share_bound_complete(existing):
+                if existing.get("library_variant") == variant and share_bound_complete(existing):
+                    share_payloads.append(existing)
                     share_completed += 1
                     print(
                         f"[share {share_completed}/{share_total}] resume {bound_id}",
@@ -340,15 +338,13 @@ def main() -> None:
                 )
             payload.update(
                 {
-                    "library_variant": (
-                        "structural_full" if args.max_extra_service_departures == 0
-                        else f"structural_full_service_plus_{args.max_extra_service_departures}"
-                    ),
+                    "library_variant": variant,
                     "regional_inland_capacity_multiplier": spec.capacity_multiplier,
                     "regional_inland_arc_ids": list(spec.target_arc_ids),
                 }
             )
             write_json_atomic(checkpoint, payload)
+            share_payloads.append(payload)
             share_completed += 1
             print(
                 f"[share {share_completed}/{share_total}] {bound_id} "
@@ -356,10 +352,6 @@ def main() -> None:
                 flush=True,
             )
 
-    share_payloads = [
-        load_json(path)
-        for path in sorted((checkpoint_root / "share_bounds").glob("*.json"))
-    ]
     unresolved = [row for row in share_payloads if not share_bound_complete(row)]
     if unresolved:
         raise RuntimeError(
@@ -368,7 +360,8 @@ def main() -> None:
         )
 
     endpoint_rows = [
-        {key: value for key, value in row.items() if key not in {"solver_calls", "allocations"}}
+        {key: value for key, value in row.items()
+         if key not in {"solver_calls", "allocations", "numerical_retry_attempts"}}
         for row in endpoint_payloads
     ]
     write_csv(args.output / "exact_endpoint_summary.csv", endpoint_rows, list(endpoint_rows[0]))
@@ -467,14 +460,12 @@ def main() -> None:
         args.output / "manifest.json",
         {
             "generated_at_utc": datetime.now(timezone.utc).isoformat(),
-            "library_variant": (
-                "structural_full" if args.max_extra_service_departures == 0
-                else f"structural_full_service_plus_{args.max_extra_service_departures}"
-            ),
+            "library_variant": variant,
             "max_extra_service_departures": args.max_extra_service_departures,
             "structural_source": str(args.structural_results),
             "capacity_multipliers": list(CAPACITY_MULTIPLIERS),
-            "west_coast_delays_h": list(DELAYS_H),
+            "west_coast_delays_h": delays_h,
+            "solver_options": solver_options,
             "conditions": [
                 {
                     **asdict(spec.condition),
