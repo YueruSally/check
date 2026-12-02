@@ -490,6 +490,9 @@ def _resource_consistency_error(
     allocations: tuple[RouteAllocation, ...],
     values: Iterable[float],
 ) -> float:
+    if not model.config.constraints.enforce_capacity:
+        # The diagnostics still report usage when the MILP has no capacity rows.
+        return 0.0
     quantities = list(values)[: model.quantity_variable_count]
     model_usage: dict[tuple[str, str, str], float] = {
         key: 0.0 for key, _ in model.resource_capacities
